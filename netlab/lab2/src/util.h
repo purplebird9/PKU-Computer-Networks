@@ -18,8 +18,8 @@ extern "C" {
 uint32_t compute_checksum(const void *pkt, size_t n_bytes);
 
 // Use it to initialize a complete RTP packet.
-int rtp_makepkt(rtp_packet_t *pkt, uint32_t seq_num, uint8_t flags,
-                const void *payload, size_t length);
+rtp_packet_t rtp_makepkt(uint32_t seq_num, uint8_t flags,
+                         const void *payload, size_t length);
 
 // Use it to send a complete RTP packet(with checksum computed).
 ssize_t rtp_sendto(int sockfd, const rtp_packet_t *pkt,

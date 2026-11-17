@@ -31,31 +31,31 @@ uint32_t compute_checksum(const void* pkt, size_t n_bytes) {
     return crc;
 }
 
-int rtp_makepkt(rtp_packet_t* pkt, uint32_t seq_num, uint8_t flags,
-                const void* payload, size_t length) {
+rtp_packet_t rtp_makepkt(uint32_t seq_num, uint8_t flags,
+                         const void* payload, size_t length) {
+    rtp_packet_t pkt = {0};
     const uint8_t valid_flags = RTP_SYN | RTP_ACK | RTP_FIN;
-    if (pkt == NULL || seq_num >= (1U << 30) ||
+    if (seq_num >= (1U << 30) ||
         (flags & (uint8_t)~valid_flags) != 0 ||
         ((flags & RTP_SYN) != 0 && (flags & RTP_FIN) != 0) ||
         (flags != 0 && length != 0) ||
         (payload == NULL && length != 0)) {
         errno = EINVAL;
-        return -1;
+        return pkt;
     }
     if (length > PAYLOAD_MAX) {
         errno = EMSGSIZE;
-        return -1;
+        return pkt;
     }
 
-    memset(pkt, 0, sizeof(*pkt));
-    pkt->rtp.seq_num = seq_num;
-    pkt->rtp.length = (uint16_t)length;
-    pkt->rtp.flags = flags;
-    if (length != 0) memcpy(pkt->payload, payload, length);
+    pkt.rtp.seq_num = seq_num;
+    pkt.rtp.length = (uint16_t)length;
+    pkt.rtp.flags = flags;
+    if (length != 0) memcpy(pkt.payload, payload, length);
 
     size_t pkt_size = sizeof(rtp_header_t) + length;
-    pkt->rtp.checksum = compute_checksum(pkt, pkt_size);
-    return 0;
+    pkt.rtp.checksum = compute_checksum(&pkt, pkt_size);
+    return pkt;
 }
 
 ssize_t rtp_sendto(int sockfd, const rtp_packet_t* pkt,
