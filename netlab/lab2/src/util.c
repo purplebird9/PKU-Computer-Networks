@@ -1,6 +1,11 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "util.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 
 static uint32_t crc32_for_byte(uint32_t r) {
@@ -33,6 +38,51 @@ uint32_t compute_checksum(const void* pkt, size_t n_bytes) {
 
 uint32_t rtp_seq_next(uint32_t seq_num) {
     return (seq_num + 1U) & ((1U << 30) - 1U);
+}
+
+int rtp_timer_start(rtp_timer_t* timer, uint32_t timeout_ms) {
+    if (timer == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &timer->deadline) < 0) return -1;
+
+    timer->deadline.tv_sec += (time_t)(timeout_ms / 1000U);
+    timer->deadline.tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
+    if (timer->deadline.tv_nsec >= 1000000000L) {
+        timer->deadline.tv_sec++;
+        timer->deadline.tv_nsec -= 1000000000L;
+    }
+    return 0;
+}
+
+int rtp_timer_remaining_ms(const rtp_timer_t* timer) {
+    if (timer == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -1;
+
+    int64_t seconds = (int64_t)timer->deadline.tv_sec - now.tv_sec;
+    int64_t nanoseconds =
+        (int64_t)timer->deadline.tv_nsec - now.tv_nsec;
+    if (nanoseconds < 0) {
+        seconds--;
+        nanoseconds += 1000000000LL;
+    }
+    if (seconds < 0 || (seconds == 0 && nanoseconds == 0)) return 0;
+
+    uint64_t remaining = (uint64_t)seconds * 1000U +
+                         ((uint64_t)nanoseconds + 999999U) / 1000000U;
+    return remaining > INT_MAX ? INT_MAX : (int)remaining;
+}
+
+int rtp_timer_expired(const rtp_timer_t* timer) {
+    int remaining = rtp_timer_remaining_ms(timer);
+    if (remaining < 0) return -1;
+    return remaining == 0;
 }
 
 

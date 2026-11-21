@@ -13,12 +13,26 @@ extern "C" {
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 uint32_t compute_checksum(const void *pkt, size_t n_bytes);
 
 // 递增seq，超过范围后回绕。
 uint32_t rtp_seq_next(uint32_t seq_num);
+
+typedef struct RtpTimer {
+    struct timespec deadline;
+} rtp_timer_t;
+
+// 从当前单调时钟开始计时，timeout_ms后到期。成功返回0。
+int rtp_timer_start(rtp_timer_t *timer, uint32_t timeout_ms);
+
+// 已到期返回1，未到期返回0，获取时钟失败返回-1。
+int rtp_timer_expired(const rtp_timer_t *timer);
+
+// 返回剩余毫秒数（向上取整），已到期返回0，失败返回-1。
+int rtp_timer_remaining_ms(const rtp_timer_t *timer);
 
 // 检查checksum；expected_flags非0时同时检查flags，传0则跳过flags检查。
 int rtp_checkpkt(const rtp_packet_t *pkt, uint8_t expected_flags);
@@ -58,7 +72,8 @@ ssize_t rtp_sendto(int sockfd, const rtp_packet_t *pkt,
  *   4. datagram 实际长度必须等于 sizeof(rtp_header_t) + header.length；
  *   5. seq_num在合法范围内。
  *
- * 该函数不检查 checksum、flags 和 seq_num。调用者收到报文后，
+ * 该函数检查 seq_num 是否在 30-bit 范围内，但不检查 checksum、
+ * flags 和 seq_num 的阶段语义。调用者收到报文后，
  * 应根据 SYN、ACK、FIN 或数据传输阶段调用 rtp_checkpkt，
  * 并另行检查序号。
  * recvfrom 被 EINTR 中断时会重试；MSG_TRUNC 用于发现超长 datagram。
