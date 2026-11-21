@@ -189,7 +189,7 @@ ssize_t rtp_recvfrom(int sockfd, rtp_packet_t* pkt, struct sockaddr* src_addr,
         (size_t)received > sizeof(wire_pkt) || // 报文过长
         wire_pkt.rtp.length > PAYLOAD_MAX || // payload过长
         (size_t)received != sizeof(rtp_header_t) + wire_pkt.rtp.length ||// 报文长度不匹配
-        wire_pkt.rtp.seq_num < (1U << 30)) { // seq_num不合法
+        wire_pkt.rtp.seq_num >= (1U << 30)) { // seq_num不合法
         errno = EBADMSG;
         return -1;
     }
