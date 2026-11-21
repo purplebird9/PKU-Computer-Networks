@@ -31,6 +31,39 @@ uint32_t compute_checksum(const void* pkt, size_t n_bytes) {
     return crc;
 }
 
+uint32_t rtp_seq_next(uint32_t seq_num) {
+    return (seq_num + 1U) & ((1U << 30) - 1U);
+}
+
+
+int rtp_checkpkt(const rtp_packet_t* pkt, uint8_t expected_flags) {
+
+    // 检查payload
+    const uint8_t valid_flags = RTP_SYN | RTP_ACK | RTP_FIN;
+    if (pkt == NULL || pkt->rtp.length > PAYLOAD_MAX) {
+        return 0;
+    }
+
+    // 检查flag
+    if (expected_flags != 0 && // expected_flags传0，就跳过flag检查
+        ((expected_flags & (uint8_t)~valid_flags) != 0 ||
+         ((expected_flags & RTP_SYN) != 0 &&
+          (expected_flags & RTP_FIN) != 0) ||
+         pkt->rtp.flags != expected_flags)) {
+        return 0;
+    }
+
+    // 检查checksum
+    size_t pkt_size = sizeof(rtp_header_t) + pkt->rtp.length;
+    rtp_packet_t checked_pkt = {0};
+    memcpy(&checked_pkt, pkt, pkt_size);
+    uint32_t received_checksum = checked_pkt.rtp.checksum;
+    checked_pkt.rtp.checksum = 0;
+    return compute_checksum(&checked_pkt, pkt_size) == received_checksum;
+}
+
+
+
 rtp_packet_t rtp_makepkt(uint32_t seq_num, uint8_t flags,
                          const void* payload, size_t length) {
     rtp_packet_t pkt = {0};
@@ -102,21 +135,15 @@ ssize_t rtp_recvfrom(int sockfd, rtp_packet_t* pkt, struct sockaddr* src_addr,
     } while (received < 0 && errno == EINTR);
 
     if (received < 0) return -1;
-    if ((size_t)received < sizeof(rtp_header_t) ||
-        (size_t)received > sizeof(wire_pkt) ||
-        wire_pkt.rtp.length > PAYLOAD_MAX ||
-        (size_t)received != sizeof(rtp_header_t) + wire_pkt.rtp.length) {
+    if ((size_t)received < sizeof(rtp_header_t) || // 报文过短
+        (size_t)received > sizeof(wire_pkt) || // 报文过长
+        wire_pkt.rtp.length > PAYLOAD_MAX || // payload过长
+        (size_t)received != sizeof(rtp_header_t) + wire_pkt.rtp.length ||// 报文长度不匹配
+        wire_pkt.rtp.seq_num < (1U << 30)) { // seq_num不合法
         errno = EBADMSG;
         return -1;
     }
 
-    uint32_t received_checksum = wire_pkt.rtp.checksum;
-    wire_pkt.rtp.checksum = 0;
-    if (compute_checksum(&wire_pkt, (size_t)received) != received_checksum) {
-        errno = EBADMSG;
-        return -1;
-    }
-    wire_pkt.rtp.checksum = received_checksum;
     memcpy(pkt, &wire_pkt, (size_t)received);
     return received;
 }

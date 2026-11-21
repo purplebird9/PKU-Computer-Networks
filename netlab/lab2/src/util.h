@@ -17,16 +17,57 @@ extern "C" {
 
 uint32_t compute_checksum(const void *pkt, size_t n_bytes);
 
+// 递增seq，超过范围后回绕。
+uint32_t rtp_seq_next(uint32_t seq_num);
+
+// 检查checksum；expected_flags非0时同时检查flags，传0则跳过flags检查。
+int rtp_checkpkt(const rtp_packet_t *pkt, uint8_t expected_flags);
+
 // Use it to initialize a complete RTP packet.
 rtp_packet_t rtp_makepkt(uint32_t seq_num, uint8_t flags,
                          const void *payload, size_t length);
 
-// Use it to send a complete RTP packet(with checksum computed).
+/*
+ * 发送一个完整的 RTP 报文，一次调用只发送一个 UDP datagram。
+ *
+ * 发送前检查：
+ *   1. pkt 不能为 NULL；
+ *   2. pkt->rtp.length 不能超过 PAYLOAD_MAX。
+ *
+ * 实际发送的长度为 sizeof(rtp_header_t) + pkt->rtp.length，
+ * 不会发送 rtp_packet_t 中未使用的 payload 空间。函数会复制报文，
+ * 将副本的 checksum 置 0 后重新计算，因此不会修改调用者的 pkt。
+ * 该函数不检查 flags、seq_num 或当前协议阶段是否匹配。
+ * sendto 被 EINTR 中断时会重试。
+ *
+ * 成功返回发送字节数；失败返回 -1。pkt 为 NULL 时 errno=EINVAL，
+ * payload 过长时 errno=EMSGSIZE，异常短发送时 errno=EIO，
+ * 其他错误保留 sendto 设置的 errno。
+ */
 ssize_t rtp_sendto(int sockfd, const rtp_packet_t *pkt,
-                   const struct sockaddr *dest_addr, socklen_t addrlen); // addrlen=16(ipv4) or 28(ipv6)
+                   const struct sockaddr *dest_addr, socklen_t addrlen);
 
-// Use it to receive and validate a complete RTP packet;
-// A malformed packet fails with errno set to EBADMSG.
+/*
+ * 接收一个完整的 RTP 报文，一次调用只读取一个 UDP datagram。
+ * src_addr/addrlen 由 recvfrom 填入该 datagram 的发送端地址。
+ *
+ * 收到后检查：
+ *   1. pkt 不能为 NULL；
+ *   2. datagram 至少包含完整 RTP header，且不能大于 rtp_packet_t；
+ *   3. header.length 不超过 PAYLOAD_MAX；
+ *   4. datagram 实际长度必须等于 sizeof(rtp_header_t) + header.length；
+ *   5. seq_num在合法范围内。
+ *
+ * 该函数不检查 checksum、flags 和 seq_num。调用者收到报文后，
+ * 应根据 SYN、ACK、FIN 或数据传输阶段调用 rtp_checkpkt，
+ * 并另行检查序号。
+ * recvfrom 被 EINTR 中断时会重试；MSG_TRUNC 用于发现超长 datagram。
+ *
+ * 成功时才会将报文复制到 pkt，并返回接收字节数。pkt 为 NULL
+ * 时返回 -1 且 errno=EINVAL；格式或长度错误时 errno=EBADMSG；
+ * 超时通常为 EAGAIN/EWOULDBLOCK；
+ * 其他错误保留 recvfrom 设置的 errno。
+ */
 ssize_t rtp_recvfrom(int sockfd, rtp_packet_t *pkt,
                      struct sockaddr *src_addr, socklen_t *addrlen);
 
