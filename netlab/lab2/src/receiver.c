@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
             rtp_recvfrom(sockfd, &rcv_pkt, (struct sockaddr *)&senderAddr,
                          &senderAddrLen);
         if (received < 0) {
-            // checksum不对
+            // 报文格式或长度不对
             if (errno == EBADMSG) continue;
             // 超时
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -66,19 +66,26 @@ int main(int argc, char **argv) {
             LOG_FATAL("recvfrom(): %s\n", strerror(errno));
         }
 
-        if (rcv_pkt.rtp.flags == RTP_SYN && rcv_pkt.rtp.length == 0 &&
-            rcv_pkt.rtp.seq_num < (1U << 30)) {
+        // 检查包的checksum和flags。
+        if (rtp_checkpkt(&rcv_pkt, RTP_SYN)) {
             break;
         }
     }
 
     // 2.R-SYNACK
-    uint32_t seq_num = (rcv_pkt.rtp.seq_num + 1) % (1U << 30); // seq溢出回绕
+    uint32_t seq_num = rtp_seq_next(rcv_pkt.rtp.seq_num);
     rtp_packet_t snd_pkt = rtp_makepkt(seq_num, RTP_SYN | RTP_ACK, NULL, 0);
     rtp_sendto(sockfd, &snd_pkt, (struct sockaddr *)&senderAddr, senderAddrLen);
 
     // 3.S-ACK
-    rtp_recvfrom(sockfd, &rcv_pkt, (struct sockaddr *)&senderAddr, &senderAddrLen);
+    ssize_t received =
+        rtp_recvfrom(sockfd, &rcv_pkt, (struct sockaddr *)&senderAddr,
+                     &senderAddrLen);
+    if (received >= 0 &&
+        (!rtp_checkpkt(&rcv_pkt, RTP_ACK) ||
+         rcv_pkt.rtp.seq_num != seq_num)) {
+        errno = EBADMSG;
+    }
     // TODO:
     // 成功收到，连接建立。
     // 100ms没收到,重传SYNACK or 退出

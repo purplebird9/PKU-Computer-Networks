@@ -34,7 +34,7 @@ int rtp_timer_expired(const rtp_timer_t *timer);
 // 返回剩余毫秒数（向上取整），已到期返回0，失败返回-1。
 int rtp_timer_remaining_ms(const rtp_timer_t *timer);
 
-// 检查checksum；expected_flags非0时同时检查flags，传0则跳过flags检查。
+// 检查checksum；expected_flags传0时跳过flags检查。
 int rtp_checkpkt(const rtp_packet_t *pkt, uint8_t expected_flags);
 
 // Use it to initialize a complete RTP packet.
@@ -70,12 +70,11 @@ ssize_t rtp_sendto(int sockfd, const rtp_packet_t *pkt,
  *   2. datagram 至少包含完整 RTP header，且不能大于 rtp_packet_t；
  *   3. header.length 不超过 PAYLOAD_MAX；
  *   4. datagram 实际长度必须等于 sizeof(rtp_header_t) + header.length；
- *   5. seq_num在合法范围内。
+ *   5. seq_num 必须在 30-bit 合法范围内。
  *
- * 该函数检查 seq_num 是否在 30-bit 范围内，但不检查 checksum、
- * flags 和 seq_num 的阶段语义。调用者收到报文后，
- * 应根据 SYN、ACK、FIN 或数据传输阶段调用 rtp_checkpkt，
- * 并另行检查序号。
+ * 该函数不检查 checksum、flags 和 seq_num 是否等于某个期望值。
+ * 调用者收到报文后，
+ * 应根据 SYN、ACK、FIN 或数据传输阶段调用 rtp_checkpkt。
  * recvfrom 被 EINTR 中断时会重试；MSG_TRUNC 用于发现超长 datagram。
  *
  * 成功时才会将报文复制到 pkt，并返回接收字节数。pkt 为 NULL

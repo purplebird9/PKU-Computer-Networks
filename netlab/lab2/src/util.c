@@ -94,6 +94,11 @@ int rtp_checkpkt(const rtp_packet_t* pkt, uint8_t expected_flags) {
         return 0;
     }
 
+    // SYN、ACK、FIN及其组合都不能携带payload
+    if ((pkt->rtp.flags & valid_flags) != 0 && pkt->rtp.length != 0) {
+        return 0;
+    }
+
     // 检查flag
     if (expected_flags != 0 && // expected_flags传0，就跳过flag检查
         ((expected_flags & (uint8_t)~valid_flags) != 0 ||
@@ -188,7 +193,7 @@ ssize_t rtp_recvfrom(int sockfd, rtp_packet_t* pkt, struct sockaddr* src_addr,
     if ((size_t)received < sizeof(rtp_header_t) || // 报文过短
         (size_t)received > sizeof(wire_pkt) || // 报文过长
         wire_pkt.rtp.length > PAYLOAD_MAX || // payload过长
-        (size_t)received != sizeof(rtp_header_t) + wire_pkt.rtp.length ||// 报文长度不匹配
+        (size_t)received != sizeof(rtp_header_t) + wire_pkt.rtp.length || // 报文长度不匹配
         wire_pkt.rtp.seq_num >= (1U << 30)) { // seq_num不合法
         errno = EBADMSG;
         return -1;
