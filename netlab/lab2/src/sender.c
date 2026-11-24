@@ -21,6 +21,7 @@ int main(int argc, char **argv) {
     const char *receiver_ip = argv[1];
     char *port_end;
     errno = 0;
+    // strtol可以同时检测非数字字符、数值溢出和越界端口。
     long receiver_port = strtol(argv[2], &port_end, 10); //10:十进制
     if (errno != 0 || argv[2][0] == '\0' || *port_end != '\0' ||
         receiver_port <= 0 || receiver_port > UINT16_MAX) { //65536
@@ -50,25 +51,113 @@ int main(int argc, char **argv) {
     seq_num = (uint32_t)rand() % (1U << 30);
 
     snd_pkt=rtp_makepkt(seq_num, RTP_SYN, NULL, 0);
-    rtp_sendto(sock, &snd_pkt, (struct sockaddr *)&dstAddr, dstAddrLen);
 
     // 2.R-SYNACK
-    ssize_t received =rtp_recvfrom(sock, &rcv_pkt, (struct sockaddr *)&dstAddr,&dstAddrLen);    
-    // TODO:如果报文发送方在等待100ms之后仍然没有收到对方的确认报文，则重传之前发送的报文。如果尝试次数超过了预设上限（设置得足够大即可，例如50），则报文的发送方可以直接退出。
+    // 每次发送SYN后最多等待100ms，超时则重传，最多发50次。
+    const int max_attempts = 50;
+    // Receiver必须回复seq=x+1的SYNACK；rtp_seq_next会处理30-bit回绕。
+    const uint32_t expected_seq = rtp_seq_next(seq_num);
+    int synack_received = 0;
+    // 外层循环表示发送次数：每轮发一次SYN，并创建新的100ms等待窗口。
+    for (int attempt = 1; attempt <= max_attempts && !synack_received;
+         attempt++) {
+
+        // 发送一次SYN
+        if (rtp_sendto(sock, &snd_pkt, (struct sockaddr *)&dstAddr,
+                       dstAddrLen) < 0) {
+            LOG_FATAL("sendto(SYN): %s\n", strerror(errno));
+        }
+
+        // start_timer()
+        rtp_timer_t timer;
+        if (rtp_timer_start(&timer, 100) < 0) {
+            LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+        }
+
+        // 内层循环处理本轮100ms内可能到达的多个datagram。
+        while (1) {
+            struct sockaddr_in srcAddr;
+            socklen_t srcAddrLen = sizeof(srcAddr);
+            // 返回>0表示收到结构合法的包；0表示deadline到期；-1表示错误。
+            ssize_t received =
+                rtp_recvfrom_timed(sock, &rcv_pkt,
+                                   (struct sockaddr *)&srcAddr, &srcAddrLen,
+                                   &timer);
+
+            // 100ms timeout，跳出内层循环，由外层循环重传SYN。                       
+            if (received == 0) break;
+
+            if (received < 0) {
+                // EBADMSG表示报文结构或长度错误；丢弃后继续使用原deadline等待。
+                if (errno == EBADMSG) continue;
+                LOG_FATAL("rtp_recvfrom_timed(SYNACK): %s\n",
+                          strerror(errno));
+            }
+            // 只接受目标Receiver发来的包，防止其他UDP发送者干扰握手。
+            if (srcAddr.sin_addr.s_addr != dstAddr.sin_addr.s_addr ||
+                srcAddr.sin_port != dstAddr.sin_port) {
+                continue;
+            }
+            // 同时校验checksum、SYN|ACK flags和期望序号x+1。
+            if (rtp_checkpkt(&rcv_pkt, RTP_SYN | RTP_ACK) &&
+                rcv_pkt.rtp.seq_num == expected_seq) {
+                synack_received = 1;
+                break;
+            }
+        }
+    }
+    // 50次发送后仍未收到合法SYNACK，认为连接无法建立。
+    if (!synack_received) {
+        LOG_FATAL("Sender: failed to receive SYNACK after 50 attempts, "
+                  "exiting...\n");
+    }
 
     // 3.S-ACK
-    seq_num = (rcv_pkt.rtp.seq_num + 1) % (1U << 30); // seq溢出回绕
+    seq_num = expected_seq;
     snd_pkt = rtp_makepkt(seq_num, RTP_ACK, NULL, 0);
-    rtp_sendto(sock, &snd_pkt, (struct sockaddr *)&dstAddr, dstAddrLen);    
-    // 由于第三次握手不需要被再次确认，Sender可以等待一定时间（例如2s）来确认Receiver是否收到第三次握手。
-    while(timer()<2){
-        // 如果等待期间Sender再次收到SYNACK报文，说明Receiver还没有收到第三次握手，则Sender需要再次发送。
-        rtp_sendto();
-        // 如果等待中Sender没有再次收到SYNACK报文，则可以认为连接已经建立，Sender可以进入传输数据的阶段。
+    if (rtp_sendto(sock, &snd_pkt, (struct sockaddr *)&dstAddr,
+                   dstAddrLen) < 0) {
+        LOG_FATAL("sendto(ACK): %s\n", strerror(errno));
     }
+
+    // 由于第三次握手没有第四次确认，Sender在固定2s窗口内监听重复SYNACK。
+    rtp_timer_t confirmation_timer;
+    if (rtp_timer_start(&confirmation_timer, 2000) < 0) {
+        LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+    }
+    while (1) {
+        struct sockaddr_in srcAddr;
+        socklen_t srcAddrLen = sizeof(srcAddr);
+        // deadline到期返回0，表示2s内没有需要处理的重复SYNACK。
+        ssize_t received =
+            rtp_recvfrom_timed(sock, &rcv_pkt,
+                               (struct sockaddr *)&srcAddr, &srcAddrLen,
+                               &confirmation_timer);
+        if (received == 0) break;
+        if (received < 0) {
+            if (errno == EBADMSG) continue;
+            LOG_FATAL("rtp_recvfrom_timed(SYNACK): %s\n",
+                      strerror(errno));
+        }
+
+        // 只有来自目标Receiver、checksum/flags/序号都正确的重复SYNACK才会触发ACK重传。
+        // 重传ACK不重置2s deadline，避免对端持续重发导致Sender永不退出。
+        if (srcAddr.sin_addr.s_addr == dstAddr.sin_addr.s_addr &&
+            srcAddr.sin_port == dstAddr.sin_port &&
+            rtp_checkpkt(&rcv_pkt, RTP_SYN | RTP_ACK) &&
+            rcv_pkt.rtp.seq_num == expected_seq) {
+            if (rtp_sendto(sock, &snd_pkt, (struct sockaddr *)&dstAddr,
+                           dstAddrLen) < 0) {
+                LOG_FATAL("sendto(ACK): %s\n", strerror(errno));
+            }
+        }
+    }
+    // 如果等待中Sender没有再次收到SYNACK报文，则可以认为连接已经建立，Sender可以进入传输数据的阶段。
+
 
 
     /* ==========================  传输数据 ============================= */
+
 
     /* ==========================  终止连接 ============================= */
     LOG_DEBUG("Sender: exiting...\n");

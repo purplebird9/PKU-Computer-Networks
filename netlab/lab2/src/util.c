@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <string.h>
 
 static uint32_t crc32_for_byte(uint32_t r) {
@@ -201,4 +202,34 @@ ssize_t rtp_recvfrom(int sockfd, rtp_packet_t* pkt, struct sockaddr* src_addr,
 
     memcpy(pkt, &wire_pkt, (size_t)received);
     return received;
+}
+
+ssize_t rtp_recvfrom_timed(int sockfd, rtp_packet_t* pkt,
+                           struct sockaddr* src_addr, socklen_t* addrlen,
+                           const rtp_timer_t* timer) {
+    if (timer == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    while (1) {
+        int wait_ms = rtp_timer_remaining_ms(timer);
+        if (wait_ms < 0) return -1;
+        if (wait_ms == 0) return 0;
+
+        struct pollfd pollfd = {.fd = sockfd, .events = POLLIN};
+        int ready = poll(&pollfd, 1, wait_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (ready == 0) return 0;
+        if (pollfd.revents & POLLIN) {
+            return rtp_recvfrom(sockfd, pkt, src_addr, addrlen);
+        }
+        if (pollfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            errno = EIO;
+            return -1;
+        }
+    }
 }

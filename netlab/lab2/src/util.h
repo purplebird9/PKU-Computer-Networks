@@ -34,7 +34,7 @@ int rtp_timer_expired(const rtp_timer_t *timer);
 // 返回剩余毫秒数（向上取整），已到期返回0，失败返回-1。
 int rtp_timer_remaining_ms(const rtp_timer_t *timer);
 
-// 检查checksum；expected_flags传0时跳过flags检查。
+// 检查checksum；expected_flags非0时同时检查flags，传0则跳过flags检查。
 int rtp_checkpkt(const rtp_packet_t *pkt, uint8_t expected_flags);
 
 // Use it to initialize a complete RTP packet.
@@ -84,6 +84,15 @@ ssize_t rtp_sendto(int sockfd, const rtp_packet_t *pkt,
  */
 ssize_t rtp_recvfrom(int sockfd, rtp_packet_t *pkt,
                      struct sockaddr *src_addr, socklen_t *addrlen);
+
+/*
+ * 在timer的固定deadline前等待并接收一个RTP datagram。
+ * 收到报文返回字节数；deadline到期返回0；错误返回-1并设置errno。
+ * EINTR之后会重新计算剩余时间，不会重置deadline。
+ */
+ssize_t rtp_recvfrom_timed(int sockfd, rtp_packet_t *pkt,
+                           struct sockaddr *src_addr, socklen_t *addrlen,
+                           const rtp_timer_t *timer);
 
 // Use it to display a help message
 #define LOG_MSG(...)                                                    \
