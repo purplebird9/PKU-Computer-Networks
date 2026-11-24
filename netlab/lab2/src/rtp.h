@@ -9,6 +9,13 @@ extern "C" {
 
 #define PAYLOAD_MAX 1461
 
+// 数据传输算法选择：0为回退N（GBN），1为选择重传（SR）。
+#define RTP_MODE_GBN 0
+#define RTP_MODE_SR 1
+#define RTP_IS_GBN(mode) ((mode) == RTP_MODE_GBN)
+#define RTP_IS_SR(mode) ((mode) == RTP_MODE_SR)
+#define RTP_MODE_IS_VALID(mode) ((unsigned int)(mode) <= RTP_MODE_SR)
+
 // flags in the rtp header
 typedef enum RtpHeaderFlag {
     RTP_SYN = 0b0001,
