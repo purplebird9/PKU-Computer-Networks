@@ -9,6 +9,179 @@
 #include <time.h>
 #include <unistd.h>
 
+/*
+ * GBN发送窗口。packets是环形数组，head指向base对应的报文，
+ * count是已发送但尚未确认的报文数。始终保持：
+ *
+ *     未确认序号范围 = [base, next_seq)
+ *     count          = base到next_seq的30-bit模距离
+ */
+typedef struct GbnWindow {
+    rtp_packet_t *packets;
+    size_t wndsize;
+    size_t head;
+    size_t count;
+    uint32_t base;
+    uint32_t next_seq;
+} gbn_window_t;
+
+static void gbn_window_init(gbn_window_t *window, size_t wndsize,
+                            uint32_t initial_seq) {
+    window->packets = calloc(wndsize, sizeof(*window->packets));
+    if (window->packets == NULL) {
+        LOG_FATAL("calloc(GBN window): %s\n", strerror(errno));
+    }
+    window->wndsize = wndsize;
+    window->head = 0;
+    window->count = 0;
+    window->base = initial_seq;
+    window->next_seq = initial_seq;
+}
+
+static void gbn_window_destroy(gbn_window_t *window) {
+    free(window->packets);
+    window->packets = NULL;
+}
+
+/*
+ * 继续读取文件、按PAYLOAD_MAX分片，直到窗口填满或文件EOF。
+ * 每个报文发送后缓存在环形数组中，用于超时重传。
+ * 窗口从空变为非空时，立即为新的base启动100ms timer。
+ */
+static void gbn_fill_window(int sockfd, const struct sockaddr_in *peer,
+                            FILE *input, gbn_window_t *window, int *eof,
+                            rtp_timer_t *progress_timer) {
+    while (!*eof && window->count < window->wndsize) {
+        char payload[PAYLOAD_MAX];
+        size_t length = fread(payload, 1, sizeof(payload), input);
+
+        if (length == 0) { // 文件读完了
+            if (ferror(input)) LOG_FATAL("fread(): %s\n", strerror(errno));
+            *eof = 1;
+            break;
+        }
+
+        // rtp_send()
+        rtp_packet_t packet =
+            rtp_makepkt(window->next_seq, 0, payload, length);
+        if (rtp_sendto(sockfd, &packet, (const struct sockaddr *)peer,
+                       sizeof(*peer)) < 0) {
+            LOG_FATAL("sendto(DATA): %s\n", strerror(errno));
+        }
+
+        // 如果该包是窗口中的最老未ACK包，开始计时。
+        if (window->count == 0 &&
+            rtp_timer_start(progress_timer, 100) < 0) {
+            LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+        }
+
+        // 更新window
+        size_t tail = (window->head + window->count) % window->wndsize;
+        window->packets[tail] = packet;
+        window->count++;
+        window->next_seq = rtp_seq_next(window->next_seq);
+
+        // 短分片是文件最后一片；它仍需等待ACK才能结束TRANSFER。
+        if (length < sizeof(payload)) {
+            if (ferror(input)) LOG_FATAL("fread(): %s\n", strerror(errno));
+            if (feof(input)) *eof = 1;
+        }
+    }
+}
+
+// GBN超时后按序重传[base,next_seq)中的所有未确认报文。
+static void gbn_resend_window(int sockfd, const struct sockaddr_in *peer,
+                              const gbn_window_t *window) {
+    for (size_t offset = 0; offset < window->count; offset++) {
+        size_t index = (window->head + offset) % window->wndsize;
+        if (rtp_sendto(sockfd, &window->packets[index],
+                       (const struct sockaddr *)peer, sizeof(*peer)) < 0) {
+            LOG_FATAL("sendto(DATA retransmission): %s\n", strerror(errno));
+        }
+    }
+}
+
+/*
+ * GBN ACK推进窗口：
+ * GBN的ACK(a)累积确认，表示Receiver下一个期待的序号为a。
+ * 只有a在(base,next_seq]中才能推进窗口。
+ * 距离为0是重复ACK；距离大于count则是过时ACK或确认了尚未发送的数据，均忽略。
+ */
+static int gbn_apply_ack(gbn_window_t *window, uint32_t ack_seq) {
+    uint32_t acked = rtp_seq_distance(window->base, ack_seq);
+    if (acked == 0 || (size_t)acked > window->count) return 0;
+
+    window->head =
+        (window->head + (size_t)acked) % window->wndsize;
+    window->count -= (size_t)acked;
+    window->base = ack_seq;
+    return 1;
+}
+
+/*
+ * GBN的TRANSFER状态事件循环：
+ *
+ * 1. 窗口有空位且文件未EOF：发送DATA(next_seq)，再递增next_seq；
+ * 2. 收到有效累积ACK：令base=ACK序号，并重启100ms定时器；
+ * 3. 收到损坏、重复或超出(base,next_seq]的ACK：忽略且不重置定时器；
+ * 4. 100ms内base没有前进且窗口非空：重传整个[base,next_seq)；
+ * 5. EOF且base==next_seq：TRANSFER结束，返回FIN的序号next_seq。
+ */
+static uint32_t gbn_transfer(int sockfd, const struct sockaddr_in *peer,
+                             FILE *input, size_t window_size,
+                             uint32_t initial_seq) {
+    gbn_window_t window;
+    gbn_window_init(&window, window_size, initial_seq);
+
+    int eof = 0;
+    rtp_timer_t progress_timer;
+
+    while (!eof || window.count != 0) {
+        gbn_fill_window(sockfd, peer, input, &window, &eof,
+                        &progress_timer);
+        if (window.count == 0) break; // 空文件，或EOF且所有数据已确认。
+
+        struct sockaddr_in src_addr;
+        socklen_t src_addr_len = sizeof(src_addr);
+        rtp_packet_t ack_packet;
+        ssize_t received =
+            rtp_recvfrom_timed(sockfd, &ack_packet,
+                               (struct sockaddr *)&src_addr, &src_addr_len,
+                               &progress_timer);
+
+        if (received == 0) {
+            // 超时表示窗口100ms没有前进，重传整个未确认窗口。
+            gbn_resend_window(sockfd, peer, &window);
+            if (rtp_timer_start(&progress_timer, 100) < 0) {
+                LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+            }
+            continue;
+        }
+
+        if (received < 0) {
+            // 结构错误的ACK不是新进展，不重置deadline。
+            if (errno == EBADMSG) continue;
+            LOG_FATAL("rtp_recvfrom_timed(DATA ACK): %s\n",
+                      strerror(errno));
+        }
+
+        if (!rtp_same_peer(&src_addr, peer)) continue;
+        if (!rtp_checkpkt(&ack_packet, RTP_ACK)) continue;
+
+        if (gbn_apply_ack(&window, ack_packet.rtp.seq_num)) {
+            // 只有base真正前进才重启“无进展”定时器。
+            if (window.count != 0 &&
+                rtp_timer_start(&progress_timer, 100) < 0) {
+                LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+            }
+        }
+    }
+
+    uint32_t fin_seq = window.next_seq;
+    gbn_window_destroy(&window);
+    return fin_seq;
+}
+
 int main(int argc, char **argv) {
     if (argc != 6) {
         LOG_FATAL("Usage: ./sender [receiver ip] [receiver port] [file path] "
@@ -157,6 +330,48 @@ int main(int argc, char **argv) {
 
 
     /* ==========================  传输数据 ============================= */
+    
+    // mode和window size都使用完整字符串解析，避免atoi把非法字符串静默解释为0。
+    char *mode_end;
+    errno = 0;
+    long parsed_mode = strtol(argv[5], &mode_end, 10);
+    if (errno != 0 || argv[5][0] == '\0' || *mode_end != '\0' ||
+        parsed_mode < RTP_MODE_GBN || parsed_mode > RTP_MODE_SR) {
+        LOG_FATAL("Invalid mode: %s\n", argv[5]);
+    }
+    int mode = (int)parsed_mode;
+
+    char *window_end;
+    errno = 0;
+    unsigned long long parsed_window = strtoull(argv[4], &window_end, 10);
+    if (errno != 0 || argv[4][0] == '\0' || *window_end != '\0' ||
+        parsed_window == 0 || parsed_window >= (1ULL << 30) ||
+        parsed_window > SIZE_MAX / sizeof(rtp_packet_t)) {
+        LOG_FATAL("Invalid window size: %s\n", argv[4]);
+    }
+    size_t window_size = (size_t)parsed_window;
+
+    FILE *input = fopen(argv[3], "rb");
+    if (input == NULL) {
+        LOG_FATAL("fopen(%s): %s\n", argv[3], strerror(errno));
+    }
+
+
+    if (RTP_IS_GBN(mode)) {
+        seq_num = gbn_transfer(sock, &dstAddr, input, window_size,
+                               expected_seq);
+    }  
+    else if (RTP_IS_SR(mode)) {
+        seq_num = sr_transfer(sock, &dstAddr, input, window_size,
+                            expected_seq);
+    }
+    if (fclose(input) != 0) {
+        LOG_FATAL("fclose(%s): %s\n", argv[3], strerror(errno));
+    }
+
+    // TRANSFER结束后，next_seq正是状态机进入FIN_WAIT时的finSeq。
+    LOG_DEBUG("GBN transfer complete, FIN sequence number: %u\n",
+                seq_num);
 
 
     /* ==========================  终止连接 ============================= */

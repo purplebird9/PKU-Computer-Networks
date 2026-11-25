@@ -6,6 +6,107 @@
 #include <string.h>
 #include <sys/socket.h>
 
+// GBN Receiver的ACK是累计确认：ack_seq表示下一个期望收到的DATA序号。
+static void gbn_send_ack(int sockfd, const struct sockaddr_in *sender,
+                         uint32_t ack_seq) {
+    rtp_packet_t ack = rtp_makepkt(ack_seq, RTP_ACK, NULL, 0);
+    if (rtp_sendto(sockfd, &ack, (const struct sockaddr *)sender,
+                   sizeof(*sender)) < 0) {
+        LOG_FATAL("sendto(DATA ACK): %s\n", strerror(errno));
+    }
+}
+
+/*
+ * GBN ESTAB状态的数据接收循环。
+ *
+ * next_seq表示Receiver当前唯一可以按序写入文件的DATA序号：
+ *
+ * 1. DATA.seq == next_seq：
+ *      写入payload，next_seq递增，并发送累计ACK(next_seq)；
+ * 2. DATA.seq != next_seq：
+ *      GBN Receiver的接收窗口逻辑大小为1，不缓存乱序或重复包；
+ *      统一丢弃payload，并重发累积ACK(next_seq)；
+ * 3. checksum/flags错误或来自其他地址：
+ *      直接丢弃，不发送ACK；
+ * 4. FIN.seq == next_seq：
+ *      TRANSFER结束，返回1并把FIN序号写入fin_seq，交给后续SHUT状态；
+ * 5. 当前Sender连续5s没有任何datagram：
+ *      返回0，调用者关闭连接。
+ */
+static int gbn_receive(int sockfd, const struct sockaddr_in *sender,
+                       FILE *output, uint32_t initial_seq,
+                       uint32_t *fin_seq) {
+    uint32_t next_seq = initial_seq;
+    // timer: sender连续5s不发数据
+    rtp_timer_t inactivity_timer;
+    if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
+        LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+    }
+
+    while (1) {
+        struct sockaddr_in src_addr;
+        socklen_t src_addr_len = sizeof(src_addr);
+        rtp_packet_t packet;
+        ssize_t received =
+            rtp_recvfrom_timed(sockfd, &packet,
+                               (struct sockaddr *)&src_addr, &src_addr_len,
+                               &inactivity_timer);
+
+        if (received == 0) {
+            // 5.Sender timeout, 从ESTAB进入CLOSED。
+            return 0;
+        }
+
+        if (received < 0) {
+            // 不合法, start_timer(),忽略
+            if (errno == EBADMSG) {
+                if (rtp_same_peer(&src_addr, sender) &&
+                    rtp_timer_start(&inactivity_timer, 5000) < 0) {
+                    LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+                }
+                continue;
+            }
+            LOG_FATAL("rtp_recvfrom_timed(DATA): %s\n", strerror(errno));
+        }
+
+        // 其他UDP sender，忽略, 不重置timer
+        if (!rtp_same_peer(&src_addr, sender)) continue;
+
+        // Sender的合法报文，start_timer()
+        if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
+            LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+        }
+
+        // 3.corrupted，忽略
+        if (!rtp_checkpkt(&packet, 0)) continue;
+        // 4.收到FIN
+        if (packet.rtp.flags == RTP_FIN) {
+            if (packet.rtp.seq_num == next_seq) {
+                *fin_seq = packet.rtp.seq_num;
+                return 1;
+            }
+            continue;
+        }
+        // 收到DATA，flags必须为0，而且必须实际携带至少一个字节。
+        if (packet.rtp.flags != 0 || packet.rtp.length == 0) continue;
+
+        // 1. DATA.seq != next_seq, 发送ACK(next_seq)并丢弃payload
+        if (packet.rtp.seq_num != next_seq) {
+            gbn_send_ack(sockfd, sender, next_seq);
+            continue;
+        }
+
+        // 2. DATA.seq == next_seq, 发送ACK(next_seq+1)并写入文件
+        size_t written =
+            fwrite(packet.payload, 1, packet.rtp.length, output);
+        if (written != packet.rtp.length) {
+            LOG_FATAL("fwrite(): %s\n", strerror(errno));
+        }
+        next_seq = rtp_seq_next(next_seq);
+        gbn_send_ack(sockfd, sender, next_seq);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 5) {
         LOG_FATAL("Usage: ./receiver [listen port] [file path] [window size] "
@@ -133,9 +234,55 @@ int main(int argc, char **argv) {
     }
 
     /* ==========================  传输数据 ============================= */
+    // 使用完整字符串解析，避免atoi把非法输入静默转换为0（GBN）。
+    char *mode_end;
+    errno = 0;
+    long parsed_mode = strtol(argv[4], &mode_end, 10);
+    if (errno != 0 || argv[4][0] == '\0' || *mode_end != '\0' ||
+        parsed_mode < RTP_MODE_GBN || parsed_mode > RTP_MODE_SR) {
+        LOG_FATAL("Invalid mode: %s\n", argv[4]);
+    }
+    int mode = (int)parsed_mode;
 
-
+    char *window_end;
+    errno = 0;
+    unsigned long long rcvwnd = strtoull(argv[3], &window_end, 10); //接收窗口，GBN不需要
+    if (errno != 0 || argv[3][0] == '\0' || *window_end != '\0' ||
+        rcvwnd == 0 || rcvwnd >= (1ULL << 30)) {
+        LOG_FATAL("Invalid window size: %s\n", argv[3]);
+    }
     
+    FILE *output = fopen(argv[2], "wb");
+    if (output == NULL) {
+        LOG_FATAL("fopen(%s): %s\n", argv[2], strerror(errno));
+    }
+
+    uint32_t fin_seq;
+    int fin_received = 0;
+    if (RTP_IS_GBN(mode))
+    {
+        fin_received = gbn_receive(sockfd, &senderAddr, output, seq_num, &fin_seq);
+    }
+    else if (RTP_IS_SR(mode))
+    {
+        // TODO
+    }
+    if (fclose(output) != 0) {
+        LOG_FATAL("fclose(%s): %s\n", argv[2], strerror(errno));
+    }
+
+    if (!fin_received) {
+        // ESTAB状态连续5s没有报文，按状态图直接进入CLOSED。
+        LOG_DEBUG("Receiver: data transfer timeout\n");
+        close(sockfd);
+        return 0;
+    }
+
+    // TRANSFER已消费合法FIN；保存序号供后续SHUT阶段发送FINACK。
+    seq_num = fin_seq;
+    LOG_DEBUG("GBN transfer complete, FIN sequence number: %u\n", seq_num);
+
+
     /* ==========================  终止连接 ============================= */
 
     LOG_DEBUG("Receiver: exiting...\n");

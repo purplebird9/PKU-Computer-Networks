@@ -38,7 +38,17 @@ uint32_t compute_checksum(const void* pkt, size_t n_bytes) {
 }
 
 uint32_t rtp_seq_next(uint32_t seq_num) {
-    return (seq_num + 1U) & ((1U << 30) - 1U);
+    return (seq_num + 1U) & RTP_SEQ_MASK;
+}
+
+uint32_t rtp_seq_distance(uint32_t from, uint32_t to) {
+    return (to - from) & RTP_SEQ_MASK;
+}
+
+int rtp_same_peer(const struct sockaddr_in* lhs,
+                  const struct sockaddr_in* rhs) {
+    return lhs->sin_addr.s_addr == rhs->sin_addr.s_addr &&
+           lhs->sin_port == rhs->sin_port;
 }
 
 int rtp_timer_start(rtp_timer_t* timer, uint32_t timeout_ms) {

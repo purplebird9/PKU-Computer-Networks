@@ -11,6 +11,7 @@ extern "C" {
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -18,8 +19,17 @@ extern "C" {
 
 uint32_t compute_checksum(const void *pkt, size_t n_bytes);
 
+#define RTP_SEQ_MASK ((1U << 30) - 1U)
+
 // 递增seq，超过范围后回绕。
 uint32_t rtp_seq_next(uint32_t seq_num);
+
+// 计算30-bit序号空间中从from向右到to的模距离。
+uint32_t rtp_seq_distance(uint32_t from, uint32_t to);
+
+// IPv4地址和UDP端口都相同时返回1，否则返回0。
+int rtp_same_peer(const struct sockaddr_in *lhs,
+                  const struct sockaddr_in *rhs);
 
 typedef struct RtpTimer {
     struct timespec deadline;

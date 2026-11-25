@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define PAYLOAD_MAX 1461
+#define PAYLOAD_MAX 1461 // MTU(1500) - UDP header(8) - RTP header(11)
 
 // 数据传输算法选择：0为回退N（GBN），1为选择重传（SR）。
 #define RTP_MODE_GBN 0
