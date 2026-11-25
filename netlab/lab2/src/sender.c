@@ -18,20 +18,20 @@
  */
 typedef struct GbnWindow {
     rtp_packet_t *packets;
-    size_t wndsize;
+    size_t sndwnd;
     size_t head;
     size_t count;
     uint32_t base;
     uint32_t next_seq;
 } gbn_window_t;
 
-static void gbn_window_init(gbn_window_t *window, size_t wndsize,
+static void gbn_window_init(gbn_window_t *window, size_t sndwnd,
                             uint32_t initial_seq) {
-    window->packets = calloc(wndsize, sizeof(*window->packets));
+    window->packets = calloc(sndwnd, sizeof(*window->packets));
     if (window->packets == NULL) {
         LOG_FATAL("calloc(GBN window): %s\n", strerror(errno));
     }
-    window->wndsize = wndsize;
+    window->sndwnd = sndwnd;
     window->head = 0;
     window->count = 0;
     window->base = initial_seq;
@@ -51,7 +51,7 @@ static void gbn_window_destroy(gbn_window_t *window) {
 static void gbn_fill_window(int sockfd, const struct sockaddr_in *peer,
                             FILE *input, gbn_window_t *window, int *eof,
                             rtp_timer_t *progress_timer) {
-    while (!*eof && window->count < window->wndsize) {
+    while (!*eof && window->count < window->sndwnd) {
         char payload[PAYLOAD_MAX];
         size_t length = fread(payload, 1, sizeof(payload), input);
 
@@ -76,7 +76,7 @@ static void gbn_fill_window(int sockfd, const struct sockaddr_in *peer,
         }
 
         // 更新window
-        size_t tail = (window->head + window->count) % window->wndsize;
+        size_t tail = (window->head + window->count) % window->sndwnd;
         window->packets[tail] = packet;
         window->count++;
         window->next_seq = rtp_seq_next(window->next_seq);
@@ -93,7 +93,7 @@ static void gbn_fill_window(int sockfd, const struct sockaddr_in *peer,
 static void gbn_resend_window(int sockfd, const struct sockaddr_in *peer,
                               const gbn_window_t *window) {
     for (size_t offset = 0; offset < window->count; offset++) {
-        size_t index = (window->head + offset) % window->wndsize;
+        size_t index = (window->head + offset) % window->sndwnd;
         if (rtp_sendto(sockfd, &window->packets[index],
                        (const struct sockaddr *)peer, sizeof(*peer)) < 0) {
             LOG_FATAL("sendto(DATA retransmission): %s\n", strerror(errno));
@@ -112,7 +112,7 @@ static int gbn_apply_ack(gbn_window_t *window, uint32_t ack_seq) {
     if (acked == 0 || (size_t)acked > window->count) return 0;
 
     window->head =
-        (window->head + (size_t)acked) % window->wndsize;
+        (window->head + (size_t)acked) % window->sndwnd;
     window->count -= (size_t)acked;
     window->base = ack_seq;
     return 1;
