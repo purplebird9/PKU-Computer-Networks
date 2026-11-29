@@ -6,8 +6,8 @@
 #include <string.h>
 #include <sys/socket.h>
 
-// GBN Receiver的ACK是累计确认：ack_seq表示下一个期望收到的DATA序号。
-static void gbn_send_ack(int sockfd, const struct sockaddr_in *sender,
+// GBN 传入下一个期望序号，SR 传入收到的 DATA 序号。
+static void send_data_ack(int sockfd, const struct sockaddr_in *sender,
                          uint32_t ack_seq) {
     rtp_packet_t ack = rtp_makepkt(ack_seq, RTP_ACK, NULL, 0);
     if (rtp_sendto(sockfd, &ack, (const struct sockaddr *)sender,
@@ -92,7 +92,7 @@ static int gbn_receive(int sockfd, const struct sockaddr_in *sender,
 
         // 1. DATA.seq != next_seq, 发送ACK(next_seq)并丢弃payload
         if (packet.rtp.seq_num != next_seq) {
-            gbn_send_ack(sockfd, sender, next_seq);
+            send_data_ack(sockfd, sender, next_seq);
             continue;
         }
 
@@ -103,8 +103,84 @@ static int gbn_receive(int sockfd, const struct sockaddr_in *sender,
             LOG_FATAL("fwrite(): %s\n", strerror(errno));
         }
         next_seq = rtp_seq_next(next_seq);
-        gbn_send_ack(sockfd, sender, next_seq);
+        send_data_ack(sockfd, sender, next_seq);
     }
+}
+
+// SR Receiver 接收窗口里的一个缓存槽
+typedef struct SrReceiveSlot {
+    uint16_t length; // DATA 至少有一个字节，0 表示空槽。
+    char payload[PAYLOAD_MAX];
+} sr_receive_slot_t;
+
+static int sr_receive(int sockfd, const struct sockaddr_in *sender,
+                      FILE *output, size_t window_size, uint32_t initial_seq,
+                      uint32_t *fin_seq) {
+    sr_receive_slot_t *slots = calloc(window_size, sizeof(*slots));
+    if (slots == NULL) LOG_FATAL("calloc(SR receive window): %s\n", strerror(errno));
+
+    uint32_t rcv_base = initial_seq;
+    size_t head = 0;
+    int fin_received = 0;
+    rtp_timer_t inactivity_timer;
+    if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
+        LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+    }
+
+    while (1) {
+        struct sockaddr_in src = {0};
+        socklen_t src_len = sizeof(src);
+        rtp_packet_t packet;
+        ssize_t received = rtp_recvfrom_timed(
+            sockfd, &packet, (struct sockaddr *)&src, &src_len, &inactivity_timer);
+        if (received == 0) break;
+        if (received < 0 && errno != EBADMSG) {
+            LOG_FATAL("rtp_recvfrom_timed(SR DATA): %s\n", strerror(errno));
+        }
+        if (!rtp_same_peer(&src, sender)) continue;
+        if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
+            LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
+        }
+        if (received < 0 || !rtp_checkpkt(&packet, 0)) continue;
+
+        uint32_t seq = packet.rtp.seq_num;
+        if (packet.rtp.flags == RTP_FIN && seq == rcv_base) {
+            *fin_seq = seq;
+            fin_received = 1;
+            break;
+        }
+        if (packet.rtp.flags != 0 || packet.rtp.length == 0) continue;
+
+        uint32_t offset = rtp_seq_distance(rcv_base, seq);
+        if (offset >= window_size) {
+            // 前一个窗口的包已经交付，重发该包的 ACK 以弥补 ACK 丢失。
+            if (rtp_seq_distance(seq, rcv_base) <= window_size) {
+                send_data_ack(sockfd, sender, seq);
+            }
+            continue;
+        }
+
+        size_t index = (head + offset) % window_size;
+        if (slots[index].length == 0) {
+            slots[index].length = packet.rtp.length;
+            memcpy(slots[index].payload, packet.payload, packet.rtp.length);
+        }
+
+        // 缺口补齐后连续交付，每个分片只写一次。
+        while (slots[head].length != 0) {
+            size_t length = slots[head].length;
+            if (fwrite(slots[head].payload, 1, length, output) != length) {
+                LOG_FATAL("fwrite(): %s\n", strerror(errno));
+            }
+            slots[head].length = 0;
+            head = (head + 1) % window_size;
+            rcv_base = rtp_seq_next(rcv_base);
+        }
+        send_data_ack(sockfd, sender, seq);
+    }
+
+    free(slots);
+    return fin_received;
 }
 
 // SHUT：回复 FINACK，并等待连续 2 秒没有收到同序号的有效 FIN。
@@ -283,7 +359,9 @@ int main(int argc, char **argv) {
     errno = 0;
     unsigned long long rcvwnd = strtoull(argv[3], &window_end, 10); //接收窗口，GBN不需要
     if (errno != 0 || argv[3][0] == '\0' || *window_end != '\0' ||
-        rcvwnd == 0 || rcvwnd >= (1ULL << 30)) {
+        rcvwnd == 0 || rcvwnd >= (1ULL << 30) ||
+        (RTP_IS_SR(mode) && (rcvwnd > (1ULL << 29) ||
+                             rcvwnd > SIZE_MAX / sizeof(sr_receive_slot_t)))) {
         LOG_FATAL("Invalid window size: %s\n", argv[3]);
     }
     
@@ -300,7 +378,8 @@ int main(int argc, char **argv) {
     }
     else if (RTP_IS_SR(mode))
     {
-        // TODO
+        fin_received = sr_receive(sockfd, &senderAddr, output, (size_t)rcvwnd,
+                                  seq_num, &fin_seq);
     }
     if (fclose(output) != 0) {
         LOG_FATAL("fclose(%s): %s\n", argv[2], strerror(errno));
@@ -315,7 +394,7 @@ int main(int argc, char **argv) {
 
     // TRANSFER已消费合法FIN；保存序号供后续SHUT阶段发送FINACK。
     seq_num = fin_seq;
-    LOG_DEBUG("GBN transfer complete, FIN sequence number: %u\n", seq_num);
+    LOG_DEBUG("Transfer complete, FIN sequence number: %u\n", seq_num);
 
 
     /* ==========================  终止连接 ============================= */
