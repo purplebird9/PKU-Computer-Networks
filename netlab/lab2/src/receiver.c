@@ -1,187 +1,12 @@
+#include "gbn.h"
 #include "rtp.h"
+#include "sr.h"
 #include "util.h"
 
 #include <errno.h>
 #include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
-
-// GBN 传入下一个期望序号，SR 传入收到的 DATA 序号。
-static void send_data_ack(int sockfd, const struct sockaddr_in *sender,
-                         uint32_t ack_seq) {
-    rtp_packet_t ack = rtp_makepkt(ack_seq, RTP_ACK, NULL, 0);
-    if (rtp_sendto(sockfd, &ack, (const struct sockaddr *)sender,
-                   sizeof(*sender)) < 0) {
-        LOG_FATAL("sendto(DATA ACK): %s\n", strerror(errno));
-    }
-}
-
-/*
- * GBN ESTAB状态的数据接收循环。
- *
- * next_seq表示Receiver当前唯一可以按序写入文件的DATA序号：
- *
- * 1. DATA.seq == next_seq：
- *      写入payload，next_seq递增，并发送累计ACK(next_seq)；
- * 2. DATA.seq != next_seq：
- *      GBN Receiver的接收窗口逻辑大小为1，不缓存乱序或重复包；
- *      统一丢弃payload，并重发累积ACK(next_seq)；
- * 3. checksum/flags错误或来自其他地址：
- *      直接丢弃，不发送ACK；
- * 4. FIN.seq == next_seq：
- *      TRANSFER结束，返回1并把FIN序号写入fin_seq，交给后续SHUT状态；
- * 5. 当前Sender连续5s没有任何datagram：
- *      返回0，调用者关闭连接。
- */
-static int gbn_receive(int sockfd, const struct sockaddr_in *sender,
-                       FILE *output, uint32_t initial_seq,
-                       uint32_t *fin_seq) {
-    uint32_t next_seq = initial_seq;
-    // timer: sender连续5s不发数据
-    rtp_timer_t inactivity_timer;
-    if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
-        LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
-    }
-
-    while (1) {
-        struct sockaddr_in src_addr;
-        socklen_t src_addr_len = sizeof(src_addr);
-        rtp_packet_t packet;
-        ssize_t received =
-            rtp_recvfrom_timed(sockfd, &packet,
-                               (struct sockaddr *)&src_addr, &src_addr_len,
-                               &inactivity_timer);
-
-        if (received == 0) {
-            // 5.Sender timeout, 从ESTAB进入CLOSED。
-            return 0;
-        }
-
-        if (received < 0) {
-            // 不合法, start_timer(),忽略
-            if (errno == EBADMSG) {
-                if (rtp_same_peer(&src_addr, sender) &&
-                    rtp_timer_start(&inactivity_timer, 5000) < 0) {
-                    LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
-                }
-                continue;
-            }
-            LOG_FATAL("rtp_recvfrom_timed(DATA): %s\n", strerror(errno));
-        }
-
-        // 其他UDP sender，忽略, 不重置timer
-        if (!rtp_same_peer(&src_addr, sender)) continue;
-
-        // Sender的合法报文，start_timer()
-        if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
-            LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
-        }
-
-        // 3.corrupted，忽略
-        if (!rtp_checkpkt(&packet, 0)) continue;
-        // 4.收到FIN
-        if (packet.rtp.flags == RTP_FIN) {
-            if (packet.rtp.seq_num == next_seq) {
-                *fin_seq = packet.rtp.seq_num;
-                return 1;
-            }
-            continue;
-        }
-        // 收到DATA，flags必须为0，而且必须实际携带至少一个字节。
-        if (packet.rtp.flags != 0 || packet.rtp.length == 0) continue;
-
-        // 1. DATA.seq != next_seq, 发送ACK(next_seq)并丢弃payload
-        if (packet.rtp.seq_num != next_seq) {
-            send_data_ack(sockfd, sender, next_seq);
-            continue;
-        }
-
-        // 2. DATA.seq == next_seq, 发送ACK(next_seq+1)并写入文件
-        size_t written =
-            fwrite(packet.payload, 1, packet.rtp.length, output);
-        if (written != packet.rtp.length) {
-            LOG_FATAL("fwrite(): %s\n", strerror(errno));
-        }
-        next_seq = rtp_seq_next(next_seq);
-        send_data_ack(sockfd, sender, next_seq);
-    }
-}
-
-// SR Receiver 接收窗口里的一个缓存槽
-typedef struct SrReceiveSlot {
-    uint16_t length; // DATA 至少有一个字节，0 表示空槽。
-    char payload[PAYLOAD_MAX];
-} sr_receive_slot_t;
-
-static int sr_receive(int sockfd, const struct sockaddr_in *sender,
-                      FILE *output, size_t window_size, uint32_t initial_seq,
-                      uint32_t *fin_seq) {
-    sr_receive_slot_t *slots = calloc(window_size, sizeof(*slots));
-    if (slots == NULL) LOG_FATAL("calloc(SR receive window): %s\n", strerror(errno));
-
-    uint32_t rcv_base = initial_seq;
-    size_t head = 0;
-    int fin_received = 0;
-    rtp_timer_t inactivity_timer;
-    if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
-        LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
-    }
-
-    while (1) {
-        struct sockaddr_in src = {0};
-        socklen_t src_len = sizeof(src);
-        rtp_packet_t packet;
-        ssize_t received = rtp_recvfrom_timed(
-            sockfd, &packet, (struct sockaddr *)&src, &src_len, &inactivity_timer);
-        if (received == 0) break;
-        if (received < 0 && errno != EBADMSG) {
-            LOG_FATAL("rtp_recvfrom_timed(SR DATA): %s\n", strerror(errno));
-        }
-        if (!rtp_same_peer(&src, sender)) continue;
-        if (rtp_timer_start(&inactivity_timer, 5000) < 0) {
-            LOG_FATAL("rtp_timer_start(): %s\n", strerror(errno));
-        }
-        if (received < 0 || !rtp_checkpkt(&packet, 0)) continue;
-
-        uint32_t seq = packet.rtp.seq_num;
-        if (packet.rtp.flags == RTP_FIN && seq == rcv_base) {
-            *fin_seq = seq;
-            fin_received = 1;
-            break;
-        }
-        if (packet.rtp.flags != 0 || packet.rtp.length == 0) continue;
-
-        uint32_t offset = rtp_seq_distance(rcv_base, seq);
-        if (offset >= window_size) {
-            // 前一个窗口的包已经交付，重发该包的 ACK 以弥补 ACK 丢失。
-            if (rtp_seq_distance(seq, rcv_base) <= window_size) {
-                send_data_ack(sockfd, sender, seq);
-            }
-            continue;
-        }
-
-        size_t index = (head + offset) % window_size;
-        if (slots[index].length == 0) {
-            slots[index].length = packet.rtp.length;
-            memcpy(slots[index].payload, packet.payload, packet.rtp.length);
-        }
-
-        // 缺口补齐后连续交付，每个分片只写一次。
-        while (slots[head].length != 0) {
-            size_t length = slots[head].length;
-            if (fwrite(slots[head].payload, 1, length, output) != length) {
-                LOG_FATAL("fwrite(): %s\n", strerror(errno));
-            }
-            slots[head].length = 0;
-            head = (head + 1) % window_size;
-            rcv_base = rtp_seq_next(rcv_base);
-        }
-        send_data_ack(sockfd, sender, seq);
-    }
-
-    free(slots);
-    return fin_received;
-}
 
 // SHUT：回复 FINACK，并等待连续 2 秒没有收到同序号的有效 FIN。
 static void receiver_finish(int sockfd, const struct sockaddr_in *peer,
@@ -360,8 +185,7 @@ int main(int argc, char **argv) {
     unsigned long long rcvwnd = strtoull(argv[3], &window_end, 10); //接收窗口，GBN不需要
     if (errno != 0 || argv[3][0] == '\0' || *window_end != '\0' ||
         rcvwnd == 0 || rcvwnd >= (1ULL << 30) ||
-        (RTP_IS_SR(mode) && (rcvwnd > (1ULL << 29) ||
-                             rcvwnd > SIZE_MAX / sizeof(sr_receive_slot_t)))) {
+        (RTP_IS_SR(mode) && rcvwnd > (1ULL << 29))) {
         LOG_FATAL("Invalid window size: %s\n", argv[3]);
     }
     
