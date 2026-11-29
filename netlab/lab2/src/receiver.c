@@ -107,6 +107,41 @@ static int gbn_receive(int sockfd, const struct sockaddr_in *sender,
     }
 }
 
+// SHUT：回复 FINACK，并等待连续 2 秒没有收到同序号的有效 FIN。
+static void receiver_finish(int sockfd, const struct sockaddr_in *peer,
+                            uint32_t fin_seq) {
+    rtp_packet_t finack = rtp_makepkt(fin_seq, RTP_FIN | RTP_ACK, NULL, 0);
+    while (1) {
+        if (rtp_sendto(sockfd, &finack, (const struct sockaddr *)peer,
+                       sizeof(*peer)) < 0) {
+            LOG_FATAL("sendto(FINACK): %s\n", strerror(errno));
+        }
+
+        rtp_timer_t timer;
+        if (rtp_timer_start(&timer, 2000) < 0) {
+            LOG_FATAL("rtp_timer_start(SHUT): %s\n", strerror(errno));
+        }
+
+        while (1) {
+            struct sockaddr_in src;
+            socklen_t src_len = sizeof(src);
+            rtp_packet_t packet;
+            ssize_t received = rtp_recvfrom_timed(
+                sockfd, &packet, (struct sockaddr *)&src, &src_len, &timer);
+            if (received == 0) return;
+            if (received < 0) {
+                if (errno == EBADMSG) continue;
+                LOG_FATAL("rtp_recvfrom_timed(FIN): %s\n", strerror(errno));
+            }
+            // 重复 FIN 可能意味着 FINACK 丢失，重发后重新计时。
+            if (rtp_same_peer(&src, peer) && packet.rtp.seq_num == fin_seq &&
+                rtp_checkpkt(&packet, RTP_FIN)) {
+                break;
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 5) {
         LOG_FATAL("Usage: ./receiver [listen port] [file path] [window size] "
@@ -284,7 +319,7 @@ int main(int argc, char **argv) {
 
 
     /* ==========================  终止连接 ============================= */
-
+    receiver_finish(sockfd, &senderAddr, fin_seq);
     LOG_DEBUG("Receiver: exiting...\n");
     close(sockfd);
     return 0;

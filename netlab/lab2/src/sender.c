@@ -182,6 +182,43 @@ static uint32_t gbn_transfer(int sockfd, const struct sockaddr_in *peer,
     return fin_seq;
 }
 
+// FIN_WAIT：每轮发送同一个 FIN，并等待 100ms。
+static void sender_finish(int sockfd, const struct sockaddr_in *peer,
+                          uint32_t fin_seq, int max_attempts) {
+    rtp_packet_t fin = rtp_makepkt(fin_seq, RTP_FIN, NULL, 0);
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        if (rtp_sendto(sockfd, &fin, (const struct sockaddr *)peer,
+                       sizeof(*peer)) < 0) {
+            LOG_FATAL("sendto(FIN): %s\n", strerror(errno));
+        }
+
+        rtp_timer_t timer;
+        if (rtp_timer_start(&timer, 100) < 0) {
+            LOG_FATAL("rtp_timer_start(FIN): %s\n", strerror(errno));
+        }
+
+        while (1) {
+            struct sockaddr_in src;
+            socklen_t src_len = sizeof(src);
+            rtp_packet_t packet;
+            ssize_t received = rtp_recvfrom_timed(
+                sockfd, &packet, (struct sockaddr *)&src, &src_len, &timer);
+            if (received == 0) break; // 超时后进入下一轮重传。
+            if (received < 0) {
+                if (errno == EBADMSG) continue;
+                LOG_FATAL("rtp_recvfrom_timed(FINACK): %s\n", strerror(errno));
+            }
+            // 只接受当前对端对这个 FIN 的确认。
+            if (rtp_same_peer(&src, peer) && packet.rtp.seq_num == fin_seq &&
+                rtp_checkpkt(&packet, RTP_FIN | RTP_ACK)) {
+                return;
+            }
+        }
+    }
+    LOG_FATAL("Sender: failed to receive FINACK after %d attempts\n",
+              max_attempts);
+}
+
 int main(int argc, char **argv) {
     if (argc != 6) {
         LOG_FATAL("Usage: ./sender [receiver ip] [receiver port] [file path] "
@@ -362,8 +399,7 @@ int main(int argc, char **argv) {
                                expected_seq);
     }  
     else if (RTP_IS_SR(mode)) {
-        seq_num = sr_transfer(sock, &dstAddr, input, window_size,
-                            expected_seq);
+        LOG_FATAL("Sender: SR mode is not implemented\n");
     }
     if (fclose(input) != 0) {
         LOG_FATAL("fclose(%s): %s\n", argv[3], strerror(errno));
@@ -375,6 +411,8 @@ int main(int argc, char **argv) {
 
 
     /* ==========================  终止连接 ============================= */
+    // 文件发送完毕且数据全部确认后，用下一个序号发送 FIN。
+    sender_finish(sock, &dstAddr, seq_num, max_attempts);
     LOG_DEBUG("Sender: exiting...\n");
     close(sock);
     return 0;
