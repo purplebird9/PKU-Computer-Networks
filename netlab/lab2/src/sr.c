@@ -4,14 +4,24 @@
 #include <errno.h>
 #include <string.h>
 
+enum { SR_FAST_RETRANSMIT_THRESHOLD = 3 };
+
+typedef enum {
+    SR_ACK_IGNORED,
+    SR_ACK_LATER,
+    SR_ACK_ADVANCED
+} sr_ack_result_t;
+
 // ACK(n) 只确认 DATA(n)。只有窗口头连续已确认时，才释放槽位并推进 base。
-static int sr_apply_ack(send_window_t *window, uint8_t *acked, uint32_t seq) {
+static sr_ack_result_t sr_apply_ack(send_window_t *window, uint8_t *acked,
+                                    uint32_t seq) {
     uint32_t offset = rtp_seq_distance(window->base, seq);
-    if (offset >= window->count) return 0;
+    if (offset >= window->count) return SR_ACK_IGNORED;
 
     size_t index = (window->head + offset) % window->sndwnd;
+    if (acked[index]) return SR_ACK_IGNORED;
     acked[index] = 1;
-    if (offset != 0) return 0;
+    if (offset != 0) return SR_ACK_LATER;
 
     while (window->count != 0 && acked[window->head]) {
         // 清掉确认标记，环形数组回收到这个位置时可以直接发送新包。
@@ -20,7 +30,7 @@ static int sr_apply_ack(send_window_t *window, uint8_t *acked, uint32_t seq) {
         window->count--;
         window->base = rtp_seq_next(window->base);
     }
-    return 1;
+    return SR_ACK_ADVANCED;
 }
 
 uint32_t sr_transfer(int sockfd, const struct sockaddr_in *peer,
@@ -32,6 +42,7 @@ uint32_t sr_transfer(int sockfd, const struct sockaddr_in *peer,
     if (acked == NULL) LOG_FATAL("calloc(SR ACK flags): %s\n", strerror(errno));
 
     int eof = 0;
+    unsigned int later_acks = 0;
     rtp_timer_t progress_timer;
     while (!eof || window.count != 0) {
         fill_send_window(sockfd, peer, input, &window, &eof, &progress_timer);
@@ -50,10 +61,25 @@ uint32_t sr_transfer(int sockfd, const struct sockaddr_in *peer,
                 if (errno == EBADMSG) continue;
                 LOG_FATAL("rtp_recvfrom_timed(SR ACK): %s\n", strerror(errno));
             }
-            if (!rtp_same_peer(&src, peer) || !rtp_checkpkt(&ack, RTP_ACK) ||
-                !sr_apply_ack(&window, acked, ack.rtp.seq_num)) {
+            if (!rtp_same_peer(&src, peer) || !rtp_checkpkt(&ack, RTP_ACK)) continue;
+
+            sr_ack_result_t result = sr_apply_ack(&window, acked, ack.rtp.seq_num);
+            if (result == SR_ACK_IGNORED) continue;
+            if (result == SR_ACK_LATER) {
+                // 达到阈值后停止计数，同一个 base 只提前补发一次。
+                if (later_acks < SR_FAST_RETRANSMIT_THRESHOLD &&
+                    ++later_acks == SR_FAST_RETRANSMIT_THRESHOLD) {
+                    if (rtp_sendto(sockfd, &window.packets[window.head],
+                                   (const struct sockaddr *)peer,
+                                   sizeof(*peer)) < 0) {
+                        LOG_FATAL("sendto(SR fast retransmission): %s\n",
+                                  strerror(errno));
+                    }
+                }
+                // 快速重传沿用原来的窗口截止时间。
                 continue;
             }
+            later_acks = 0;
         }
         // 只有超时重传或 base 前移才更新截止时间，窗口清空时停止等待。
         if (window.count != 0 && rtp_timer_start(&progress_timer, 100) < 0) {
