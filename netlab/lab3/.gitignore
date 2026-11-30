@@ -1,0 +1,55 @@
+# ns-3 build outputs and local configuration
+/build/
+/build-*/
+!/build-support/
+/cmake-cache/
+/cmake-build-*/
+/.lock-ns3_*
+/.ns3rc
+/compile_commands.json
+/CMakeUserPresets.json
+
+# Test, coverage, and profiling outputs
+/testpy-output/
+/Testing/
+*.gcda
+*.gcno
+*.gcov
+*.profraw
+*.profdata
+
+# Simulation traces generated in the repository root
+/*.pcap
+/*.pcapng
+/*.tr
+/*.anim.xml
+
+# Python caches, virtual environments, and packaging outputs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+/.venv/
+/venv/
+/ns3env/
+/dist/
+*.egg-info/
+
+# Local editor state (keep shared VS Code tasks and launch configurations)
+/.idea/
+/.cache/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Operating system metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+
+
+privates/
